@@ -14,7 +14,7 @@ A Cloudflare Worker that accepts the [Pulse Commit](https://pulsecommit.app) web
 ## Privacy
 
 - `review` never stores, logs or echoes a body or header.
-- `inbox` stores the full request body in a KV namespace in **your** Cloudflare account for up to 7 days. A `daily_export` body contains your Health summary (`summary`, `summary_markdown`, file manifest). Anyone with the view token can read it. Run `DELETE /events` or the Clear inbox button when you are done, or delete the Worker and the namespace.
+- `inbox` stores the full request body in a KV namespace in **your** Cloudflare account for up to 7 days. A `daily_export` body contains your Health summary (`summary`, `summary_markdown`, file manifest) and a `workout` body contains one workout (`workout`, `workout_text`). Anyone with the view token can read it. Run `DELETE /events` or the Clear inbox button when you are done, or delete the Worker and the namespace.
 - The `Authorization` header and both tokens are never stored. Stored fields: `received_at`, `event_type`, `date`, `idempotency_key`, `user_agent`, `bytes`, `body`.
 - Both environments disable observability and Logpush in `wrangler.jsonc`.
 
@@ -25,8 +25,64 @@ Pulse Commit does not run this server. If you deploy it, you operate it.
 - `POST /` only for deliveries.
 - `Authorization: Bearer <token>` is compared in constant time with the `WEBHOOK_TOKEN` secret. Missing or wrong token returns 401. If the secret is not set, every request returns 401. Keep the header name in the app as `Authorization`.
 - `Content-Type` must be `application/json` (415 otherwise). Body limit is 1 MB (413 above).
-- The JSON body must be an object with `event_type` of `daily_export` or `test`. A `daily_export` also needs a `summary` object and a `date` string. Otherwise 400.
+- The JSON body must be an object with a non-empty string `event_type`. Otherwise 400.
+- `daily_export` needs a `summary` object and a `date` string. `workout` needs `date`, `idempotency_key` and `workout_text` strings and a `workout` object. `test` needs nothing else. A known event that fails its check returns 400.
 - Success returns `200 {"ok":true,"event_type":"...","bytes":N}`.
+- Any other `event_type` returns `200 {"ok":true,"ignored":true,"bytes":N}` and is not stored. See [Unknown event types](#unknown-event-types).
+
+| Request | Status | Body |
+| --- | --- | --- |
+| Missing or wrong token | 401 | `{"ok":false,"error":"unauthorized"}` |
+| `Content-Type` is not `application/json` | 415 | `{"ok":false,"error":"unsupported_media_type"}` |
+| Body over 1 MB | 413 | `{"ok":false,"error":"payload_too_large"}` |
+| Body is not JSON | 400 | `{"ok":false,"error":"invalid_json"}` |
+| JSON is not an object | 400 | `{"ok":false,"error":"invalid_body"}` |
+| `event_type` missing, empty or not a string | 400 | `{"ok":false,"error":"invalid_event_type"}` |
+| `daily_export` fails its check | 400 | `{"ok":false,"error":"invalid_daily_export"}` |
+| `workout` fails its check | 400 | `{"ok":false,"error":"invalid_workout"}` |
+| `daily_export`, `workout` or `test` | 200 | `{"ok":true,"event_type":"...","bytes":N}` |
+| Any other `event_type` | 200 | `{"ok":true,"ignored":true,"bytes":N}` |
+
+The checks run in this order, so an unknown `event_type` without the token still returns 401.
+
+## Workout event
+
+Pulse Commit 1.2.0 can send one extra request when a workout finishes:
+
+```json
+{
+  "schema_version": "1.0",
+  "event_type": "workout",
+  "date": "2026-11-25",
+  "idempotency_key": "pc-workout-0123456789ab",
+  "workout": {
+    "type": "outdoor_run",
+    "start_date": "2026-11-25T17:30:00Z",
+    "end_date": "2026-11-25T18:05:00Z",
+    "duration_minutes": 31,
+    "distance_km": 5.01
+  },
+  "workout_text": "Workout finished\nOutdoor Run\n31 min, 5.01 km"
+}
+```
+
+- It has no `summary`, `summary_markdown` or `files`.
+- The receiver checks the four fields listed above and nothing inside `workout`, so new keys in later app versions pass.
+- `review` answers 200 and discards it. `inbox` stores it like a daily export; the viewer shows `workout_text` where a daily export shows `summary_markdown`.
+- The app sends the same `idempotency_key` on every attempt for one workout, also as the `Idempotency-Key` header. The inbox does not deduplicate: each accepted attempt is one entry.
+
+## Unknown event types
+
+Later app versions can add event types with `schema_version` `"1.0"`. A receiver that answers 4xx makes the app retry and then give the event up, so this one answers 200 to any `event_type` string it does not handle:
+
+```json
+{"ok":true,"ignored":true,"bytes":57}
+```
+
+- The token, content type and size checks still apply first.
+- An ignored request is not stored in `inbox` and does not appear in the viewer.
+- The response does not repeat the `event_type` value.
+- A body that is not the envelope at all (not JSON, not an object, no string `event_type`) still returns 400.
 
 ## Inbox endpoints
 
@@ -97,6 +153,12 @@ curl -i -X POST https://pulsecommit-inbox.<your-subdomain>.workers.dev/ \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: pc-2026-11-25-3f9a1c0b7d2e' \
   -d '{"schema_version":"1.0","event_type":"daily_export","date":"2026-11-25","summary":{"steps":9412},"summary_markdown":"# 2026-11-25\n\n- Steps: 9 412\n"}'
+
+curl -i -X POST https://pulsecommit-inbox.<your-subdomain>.workers.dev/ \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: pc-workout-0123456789ab' \
+  -d '{"schema_version":"1.0","event_type":"workout","date":"2026-11-25","idempotency_key":"pc-workout-0123456789ab","workout":{"type":"outdoor_run","duration_minutes":31},"workout_text":"Workout finished\nOutdoor Run\n31 min"}'
 
 curl -s https://pulsecommit-inbox.<your-subdomain>.workers.dev/events \
   -H "Authorization: Bearer $VIEW_TOKEN"
