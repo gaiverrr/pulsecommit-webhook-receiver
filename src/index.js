@@ -2,7 +2,6 @@ import { clearEvents, getEvent, latestEvents, storeEvent } from "./inbox.js";
 import { VIEWER_CSS, VIEWER_HTML, VIEWER_JS } from "./viewer.js";
 
 const MAX_BYTES = 1024 * 1024;
-const EVENT_TYPES = new Set(["daily_export", "test"]);
 const encoder = new TextEncoder();
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const ASSETS = {
@@ -33,6 +32,10 @@ function asset(path) {
 
 const notFound = () => json(404, { ok: false, error: "not_found" });
 const unauthorized = () => json(401, { ok: false, error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
+
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 async function digest(value) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
@@ -143,18 +146,27 @@ async function ingest(request, env, inbox) {
   } catch {
     return json(400, { ok: false, error: "invalid_json" });
   }
-  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+  if (!isObject(payload)) {
     return json(400, { ok: false, error: "invalid_body" });
   }
-  if (!EVENT_TYPES.has(payload.event_type)) {
+  const eventType = payload.event_type;
+  if (typeof eventType !== "string" || eventType.length === 0) {
     return json(400, { ok: false, error: "invalid_event_type" });
   }
-  if (payload.event_type === "daily_export") {
-    const summaryOk = payload.summary !== null && typeof payload.summary === "object" && !Array.isArray(payload.summary);
-    if (!summaryOk || typeof payload.date !== "string") {
+  if (eventType === "daily_export") {
+    if (!isObject(payload.summary) || typeof payload.date !== "string") {
       return json(400, { ok: false, error: "invalid_daily_export" });
     }
+  } else if (eventType === "workout") {
+    const workoutOk =
+      typeof payload.date === "string" &&
+      typeof payload.idempotency_key === "string" &&
+      isObject(payload.workout) &&
+      typeof payload.workout_text === "string";
+    if (!workoutOk) return json(400, { ok: false, error: "invalid_workout" });
+  } else if (eventType !== "test") {
+    return json(200, { ok: true, ignored: true, bytes: bytes.byteLength });
   }
   if (inbox) await storeEvent(env.EVENTS, request, payload, bytes.byteLength);
-  return json(200, { ok: true, event_type: payload.event_type, bytes: bytes.byteLength });
+  return json(200, { ok: true, event_type: eventType, bytes: bytes.byteLength });
 }

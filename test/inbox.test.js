@@ -55,6 +55,15 @@ const daily = (n = 0) => ({
   files: [{ path: "summary.json", bytes: 20 }],
 });
 
+const workout = (n = 0) => ({
+  schema_version: "1.0",
+  event_type: "workout",
+  date: "2026-11-25",
+  idempotency_key: `pc-workout-${String(n).padStart(12, "0")}`,
+  workout: { type: "outdoor_run", start_date: "2026-11-25T17:30:00Z", end_date: "2026-11-25T18:05:00Z", duration_minutes: 31 + n },
+  workout_text: `Workout finished\nOutdoor Run ${n}`,
+});
+
 describe("inbox mode", () => {
   it("stores an accepted request with metadata and a 7 day TTL", async () => {
     const body = JSON.stringify(daily(1));
@@ -75,6 +84,52 @@ describe("inbox mode", () => {
       bytes: new TextEncoder().encode(body).length,
       body: daily(1),
     });
+  });
+
+  it("stores a workout like other accepted requests", async () => {
+    const body = JSON.stringify(workout(2));
+    const res = await ingest(body, { "Idempotency-Key": "pc-workout-000000000002", "User-Agent": "PulseCommit/1.2.0" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, event_type: "workout", bytes: new TextEncoder().encode(body).length });
+
+    expect(kv.puts).toHaveLength(1);
+    const { key, value, options } = kv.puts[0];
+    expect(key).toBe("evt:2026-11-26T10:00:00.000Z:pc-workout-000000000002");
+    expect(options.expirationTtl).toBe(7 * 24 * 60 * 60);
+    expect(JSON.parse(value)).toEqual({
+      received_at: "2026-11-26T10:00:00.000Z",
+      event_type: "workout",
+      date: "2026-11-25",
+      idempotency_key: "pc-workout-000000000002",
+      user_agent: "PulseCommit/1.2.0",
+      bytes: new TextEncoder().encode(body).length,
+      body: workout(2),
+    });
+
+    const { events } = await (await call("/events", { token: VIEW })).json();
+    expect(events).toHaveLength(1);
+    expect(events[0].event_type).toBe("workout");
+    expect(events[0].body.workout_text).toBe("Workout finished\nOutdoor Run 2");
+    expect(events[0].body.summary_markdown).toBeUndefined();
+  });
+
+  it("uses the body idempotency_key of a workout when the header is absent", async () => {
+    await ingest(workout(3));
+    expect(kv.puts[0].key).toBe("evt:2026-11-26T10:00:00.000Z:pc-workout-000000000003");
+  });
+
+  it("answers 200 ignored and stores nothing for an unknown event_type", async () => {
+    const res = await ingest({ schema_version: "1.0", event_type: "other", date: "2026-11-25", idempotency_key: "pc-other-1" }, { "Idempotency-Key": "pc-other-1" });
+    expect(res.status).toBe(200);
+    expect((await res.json()).ignored).toBe(true);
+    expect(kv.calls).toEqual([]);
+    expect((await (await call("/events", { token: VIEW })).json()).events).toEqual([]);
+  });
+
+  it("stores nothing for a workout that fails the shape check", async () => {
+    expect((await ingest({ ...workout(1), workout: null })).status).toBe(400);
+    expect((await ingest({ ...workout(1), workout_text: undefined })).status).toBe(400);
+    expect(kv.calls).toEqual([]);
   });
 
   it("uses the Idempotency-Key header, then the body field, then a random id", async () => {
@@ -130,6 +185,8 @@ describe("inbox mode", () => {
     await call("/", { method: "POST", token: VIEW, body: daily(1) });
     await ingest("{nope");
     await ingest({ event_type: "other" });
+    await ingest({});
+    await ingest({ event_type: 5 });
     await ingest(daily(1), { "Content-Type": "text/plain" });
     expect(kv.puts).toHaveLength(0);
   });
@@ -239,6 +296,8 @@ describe("review mode", () => {
       const reviewEnv = { MODE: mode, WEBHOOK_TOKEN: TOKEN, VIEW_TOKEN: VIEW, EVENTS: kv };
       const res = await ingest(daily(1), {}, reviewEnv);
       expect(res.status).toBe(200);
+      expect((await ingest(workout(1), {}, reviewEnv)).status).toBe(200);
+      expect((await ingest({ event_type: "other" }, {}, reviewEnv)).status).toBe(200);
       expect((await call("/", { environment: reviewEnv })).status).toBe(404);
       expect((await call("/viewer.js", { environment: reviewEnv })).status).toBe(404);
       expect((await call("/events", { token: VIEW, environment: reviewEnv })).status).toBe(404);

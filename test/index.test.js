@@ -14,6 +14,14 @@ function post(body, { token = TOKEN, contentType = "application/json", method = 
 }
 
 const daily = { event_type: "daily_export", date: "2026-11-23", summary: { steps: 1 } };
+const workout = {
+  schema_version: "1.0",
+  event_type: "workout",
+  date: "2026-11-23",
+  idempotency_key: "pc-workout-0123456789ab",
+  workout: { type: "outdoor_run", start_date: "2026-11-23T17:30:00Z", end_date: "2026-11-23T18:05:00Z", duration_minutes: 31 },
+  workout_text: "Workout finished\nOutdoor Run\n31 min",
+};
 
 let spies;
 beforeEach(() => {
@@ -93,9 +101,69 @@ describe("receiver", () => {
     expect((await post("null")).status).toBe(400);
   });
 
-  it("returns 400 for an unknown event_type", async () => {
-    expect((await post({ event_type: "other" })).status).toBe(400);
-    expect((await post({})).status).toBe(400);
+  it("answers 200 ignored for an unknown event_type without echoing it", async () => {
+    for (const body of [{ event_type: "other" }, { schema_version: "1.0", event_type: "sleep_SECRET-BODY-TEXT", date: "2026-11-23" }, { event_type: "Workout" }]) {
+      const raw = JSON.stringify(body);
+      const res = await post(raw);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(JSON.parse(text)).toEqual({ ok: true, ignored: true, bytes: new TextEncoder().encode(raw).length });
+      expect(text).not.toContain("SECRET-BODY-TEXT");
+    }
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 when event_type is missing, empty or not a string", async () => {
+    for (const body of [{}, { event_type: "" }, { event_type: null }, { event_type: 5 }, { event_type: ["workout"] }, { event_type: { name: "workout" } }]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ ok: false, error: "invalid_event_type" });
+    }
+  });
+
+  it("checks the token, content type and size before ignoring an unknown event_type", async () => {
+    expect((await post({ event_type: "other" }, { token: null })).status).toBe(401);
+    expect((await post({ event_type: "other" }, { token: "wrong" })).status).toBe(401);
+    expect((await post({ event_type: "other" }, { contentType: "text/plain" })).status).toBe(415);
+    expect((await post(JSON.stringify({ event_type: "other", pad: "a".repeat(1024 * 1024) }))).status).toBe(413);
+  });
+
+  it("accepts a workout", async () => {
+    const body = JSON.stringify(workout);
+    const res = await post(body);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, event_type: "workout", bytes: new TextEncoder().encode(body).length });
+  });
+
+  it("accepts a workout with an empty workout object and unknown extra fields", async () => {
+    expect((await post({ ...workout, workout: {}, workout_text: "", later_field: [1] })).status).toBe(200);
+  });
+
+  it("returns 400 for a workout that fails the shape check", async () => {
+    const bad = [
+      { date: undefined },
+      { date: 20261123 },
+      { idempotency_key: undefined },
+      { idempotency_key: 7 },
+      { workout: undefined },
+      { workout: null },
+      { workout: [] },
+      { workout: "outdoor_run" },
+      { workout_text: undefined },
+      { workout_text: 1 },
+    ];
+    for (const patch of bad) {
+      const res = await post({ ...workout, ...patch });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ ok: false, error: "invalid_workout" });
+    }
+  });
+
+  it("applies the token, content type and size checks to a workout", async () => {
+    expect((await post(workout, { token: null })).status).toBe(401);
+    expect((await post(workout, { token: "wrong" })).status).toBe(401);
+    expect((await post(workout, { contentType: "text/plain" })).status).toBe(415);
+    expect((await post(JSON.stringify({ ...workout, workout_text: "a".repeat(1024 * 1024) }))).status).toBe(413);
   });
 
   it("returns 400 for daily_export without summary object or date string", async () => {
@@ -151,6 +219,9 @@ describe("receiver", () => {
     const text = await res.text();
     expect(text).not.toContain("SECRET-BODY-TEXT");
     expect(text).not.toContain(TOKEN);
+    const workoutRes = await post({ ...workout, workout_text: "SECRET-BODY-TEXT" });
+    expect(workoutRes.status).toBe(200);
+    expect(await workoutRes.text()).not.toContain("SECRET-BODY-TEXT");
     await post("{nope SECRET-BODY-TEXT");
     await post(secretBody, { token: "wrong" });
     for (const s of spies) expect(s).not.toHaveBeenCalled();
