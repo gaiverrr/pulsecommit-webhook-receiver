@@ -40,7 +40,7 @@ export const VIEWER_HTML = `<!doctype html>
       <div class="section-header"><span>Detail</span><span id="detail-id" class="mono id"></span></div>
       <p id="placeholder" class="empty">Select an event.</p>
       <div id="detail" hidden>
-        <h2>summary_markdown</h2>
+        <h2 id="text-label">summary_markdown</h2>
         <pre id="markdown"></pre>
         <h2>body</h2>
         <pre id="json"></pre>
@@ -175,7 +175,7 @@ export const VIEWER_JS = `(() => {
       b.setAttribute("aria-current", String(e.id === selected));
       b.append(
         el("span", "time", fmtTime(e.received_at)),
-        el("span", "pill " + (e.event_type === "daily_export" ? "daily_export" : ""), String(e.event_type)),
+        el("span", "pill " + (e.event_type === "daily_export" || e.event_type === "workout" ? "daily_export" : ""), String(e.event_type)),
         el("span", "bytes", fmtBytes(e.bytes)),
         el("span", "meta", [e.date ? "date " + e.date : null, e.idempotency_key ?? "no idempotency key"].filter(Boolean).join("  ·  ")),
       );
@@ -192,8 +192,9 @@ export const VIEWER_JS = `(() => {
     $("detail").hidden = !e;
     $("detail-id").textContent = e ? (e.idempotency_key ?? "") : "";
     if (!e) return;
-    const md = e.body && typeof e.body.summary_markdown === "string" ? e.body.summary_markdown : "(no summary_markdown)";
-    $("markdown").textContent = md;
+    const field = e.body && typeof e.body.workout_text === "string" ? "workout_text" : "summary_markdown";
+    $("text-label").textContent = field;
+    $("markdown").textContent = e.body && typeof e.body[field] === "string" ? e.body[field] : "(no " + field + ")";
     $("json").textContent = JSON.stringify(e.body, null, 2);
   }
 
